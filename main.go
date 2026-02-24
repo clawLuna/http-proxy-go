@@ -52,8 +52,15 @@ func main() {
 		logger.Info("proxy server starting",
 			"addr", cfg.ListenAddr,
 			"auth", cfg.AuthEnabled,
+			"tls", cfg.TLSEnabled(),
 		)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		var err error
+		if cfg.TLSEnabled() {
+			err = server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
+		} else {
+			err = server.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", "error", err)
 			os.Exit(1)
 		}

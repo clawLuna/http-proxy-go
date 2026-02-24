@@ -30,6 +30,10 @@ type Config struct {
 	// Logging
 	LogLevel string // debug, info, warn, error
 
+	// TLS (proxy listener)
+	TLSCert string // path to TLS cert file
+	TLSKey  string // path to TLS key file
+
 	// Proxy
 	HTTPSOnly      bool // reject plain HTTP forwarding, only allow CONNECT
 	DialTimeout    time.Duration
@@ -44,6 +48,8 @@ func DefaultConfig() *Config {
 		WriteTimeout:   30 * time.Second,
 		IdleTimeout:    120 * time.Second,
 		DrainTimeout:   10 * time.Second,
+		TLSCert:        "",
+		TLSKey:         "",
 		HTTPSOnly:      false,
 		AuthEnabled:    false,
 		AuthHeader:     "X-Proxy-Key",
@@ -73,6 +79,12 @@ func (c *Config) LoadFromEnv() {
 	}
 	if v := os.Getenv("PROXY_DRAIN_TIMEOUT"); v != "" {
 		c.DrainTimeout = parseDuration(v, c.DrainTimeout)
+	}
+	if v := os.Getenv("PROXY_TLS_CERT"); v != "" {
+		c.TLSCert = v
+	}
+	if v := os.Getenv("PROXY_TLS_KEY"); v != "" {
+		c.TLSKey = v
 	}
 	if v := os.Getenv("PROXY_HTTPS_ONLY"); v != "" {
 		c.HTTPSOnly = parseBool(v)
@@ -114,7 +126,15 @@ func (c *Config) Validate() error {
 	if c.AuthEnabled && c.AuthKey == "" {
 		return fmt.Errorf("auth is enabled but PROXY_AUTH_KEY is empty")
 	}
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		return fmt.Errorf("both PROXY_TLS_CERT and PROXY_TLS_KEY must be set (or neither)")
+	}
 	return nil
+}
+
+// TLSEnabled returns true if TLS cert and key are configured.
+func (c *Config) TLSEnabled() bool {
+	return c.TLSCert != "" && c.TLSKey != ""
 }
 
 func parseDuration(s string, fallback time.Duration) time.Duration {
