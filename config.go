@@ -31,6 +31,7 @@ type Config struct {
 	LogLevel string // debug, info, warn, error
 
 	// Proxy
+	HTTPSOnly      bool // reject plain HTTP forwarding, only allow CONNECT
 	DialTimeout    time.Duration
 	RequestTimeout time.Duration
 }
@@ -43,6 +44,7 @@ func DefaultConfig() *Config {
 		WriteTimeout:   30 * time.Second,
 		IdleTimeout:    120 * time.Second,
 		DrainTimeout:   10 * time.Second,
+		HTTPSOnly:      false,
 		AuthEnabled:    false,
 		AuthHeader:     "X-Proxy-Key",
 		AuthKey:        "",
@@ -71,6 +73,9 @@ func (c *Config) LoadFromEnv() {
 	}
 	if v := os.Getenv("PROXY_DRAIN_TIMEOUT"); v != "" {
 		c.DrainTimeout = parseDuration(v, c.DrainTimeout)
+	}
+	if v := os.Getenv("PROXY_HTTPS_ONLY"); v != "" {
+		c.HTTPSOnly = parseBool(v)
 	}
 	if v := os.Getenv("PROXY_AUTH_ENABLED"); v != "" {
 		c.AuthEnabled = parseBool(v)

@@ -50,6 +50,13 @@ func NewProxyHandler(cfg *Config, logger *slog.Logger) *ProxyHandler {
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		h.handleHTTPS(w, r)
+	} else if h.config.HTTPSOnly {
+		http.Error(w, "Plain HTTP proxy disabled", http.StatusForbidden)
+		h.logger.Warn("plain HTTP rejected (https-only mode)",
+			"method", r.Method,
+			"host", r.Host,
+			"client", clientIP(r),
+		)
 	} else {
 		h.handleHTTP(w, r)
 	}
