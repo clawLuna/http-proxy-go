@@ -1,113 +1,92 @@
 package main
 
 import (
-	"crypto/tls"
-	"io"
-	"log"
-	"net"
+	"context"
+	"log/slog"
 	"net/http"
-	"time"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 )
 
-type ProxyHandler struct{}
-
-func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		// Handle HTTPS tunneling
-		h.handleHTTPS(w, r)
-	} else {
-		// Handle HTTP requests
-		h.handleHTTP(w, r)
-	}
-}
-
-func (h *ProxyHandler) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	// Create a new request to the target server
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	// Remove proxy-specific headers
-	r.RequestURI = ""
-
-	// Forward the request
-	resp, err := client.Do(r)
-	if err != nil {
-		http.Error(w, "Error forwarding request", http.StatusBadGateway)
-		log.Printf("Error forwarding HTTP request: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-
-	// Copy response headers
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
-
-	// Set status code and copy body
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
-}
-
-func (h *ProxyHandler) handleHTTPS(w http.ResponseWriter, r *http.Request) {
-	// Extract the target host
-	host := r.Host
-	if host == "" {
-		http.Error(w, "No host in request", http.StatusBadRequest)
-		return
-	}
-
-	// Dial the target server
-	targetConn, err := net.DialTimeout("tcp", host, 10*time.Second)
-	if err != nil {
-		http.Error(w, "Error connecting to target", http.StatusBadGateway)
-		log.Printf("Error dialing target %s: %v", host, err)
-		return
-	}
-	defer targetConn.Close()
-
-	// Hijack the client connection
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
-		return
-	}
-
-	clientConn, _, err := hijacker.Hijack()
-	if err != nil {
-		http.Error(w, "Error hijacking connection", http.StatusInternalServerError)
-		log.Printf("Error hijacking connection: %v", err)
-		return
-	}
-	defer clientConn.Close()
-
-	// Send 200 Connection Established to client
-	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-
-	// Tunnel data between client and target
-	go io.Copy(targetConn, clientConn)
-	io.Copy(clientConn, targetConn)
-}
-
 func main() {
-	proxy := &ProxyHandler{}
-	
-	server := &http.Server{
-		Addr:         ":8080",
-		Handler:      proxy,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
-		TLSConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
+	cfg := DefaultConfig()
+	cfg.LoadFromEnv()
+
+	if err := cfg.Validate(); err != nil {
+		slog.Error("invalid config", "error", err)
+		os.Exit(1)
 	}
 
-	log.Println("Starting proxy server on :8080")
-	log.Fatal(server.ListenAndServe())
+	logger := newLogger(cfg.LogLevel)
+
+	proxy := NewProxyHandler(cfg, logger)
+
+	// Build middleware chain: ACL → Auth → Proxy
+	var handler http.Handler = proxy
+	handler = AuthMiddleware(cfg, logger, handler)
+	handler = ACLMiddleware(cfg, logger, handler)
+
+	// Wrap with health endpoint
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok\n"))
+	})
+	mux.Handle("/", handler)
+
+	server := &http.Server{
+		Addr:         cfg.ListenAddr,
+		Handler:      mux,
+		ReadTimeout:  cfg.ReadTimeout,
+		WriteTimeout: cfg.WriteTimeout,
+		IdleTimeout:  cfg.IdleTimeout,
+	}
+
+	// Graceful shutdown
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		logger.Info("proxy server starting",
+			"addr", cfg.ListenAddr,
+			"auth", cfg.AuthEnabled,
+		)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("server error", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-stop
+	logger.Info("shutting down", "drain_timeout", cfg.DrainTimeout)
+
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
+		logger.Error("shutdown error", "error", err)
+		os.Exit(1)
+	}
+
+	logger.Info("server stopped")
+}
+
+func newLogger(level string) *slog.Logger {
+	var lvl slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: lvl,
+	}))
 }
